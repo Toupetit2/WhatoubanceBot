@@ -30,14 +30,57 @@ def rank_value(rank: str) -> int:
 
     return RANK_TIERS.index(tier)
 
+ALL_RANK_KEYS = ["UNRANKED"] + RANK_TIERS
+
+# Verrou global : load_data()/save_data() réécrivent tout data.json, donc deux
+# tâches concurrentes qui font load -> await -> save s'écrasent mutuellement.
+data_lock = asyncio.Lock()
+
+# Empêche la boucle horaire (rang max) et /update_rank_everyone (reset) de
+# tourner en même temps : sinon la boucle, qui a lu les anciens rangs, remet
+# les anciens rôles juste après le reset.
+bulk_update_lock = asyncio.Lock()
+
+
+def get_rank_role_ids(data) -> dict:
+    """role_id (int) -> nom du rang, pour tous les rôles de rang configurés."""
+    ids = {}
+    for rank in ALL_RANK_KEYS:
+        role_id = data.get(f"tft_rank_{rank}_role_id")
+        if role_id:
+            ids[int(role_id)] = rank
+    return ids
+
+
+async def set_rank_role(guild: discord.Guild, member: discord.Member, data, target_rank: str):
+    """
+    Met au membre UNIQUEMENT le rôle de target_rank : retire tous les autres rôles
+    de rang (pas seulement l'ancien connu dans data.json) et ajoute le bon.
+    Retourne True si quelque chose a changé.
+    """
+    rank_role_ids = get_rank_role_ids(data)
+    target_id = data.get(f"tft_rank_{target_rank}_role_id")
+    target_role = guild.get_role(int(target_id)) if target_id else None
+
+    to_remove = [r for r in member.roles if r.id in rank_role_ids and r != target_role]
+    to_add = target_role if target_role and target_role not in member.roles else None
+
+    if to_remove:
+        await member.remove_roles(*to_remove, reason="Mise à jour du rang TFT")
+    if to_add:
+        await member.add_roles(to_add, reason="Mise à jour du rang TFT")
+
+    return bool(to_remove or to_add)
+
+
 async def update_rank(interaction: discord.Interaction, member: discord.Member, allow_downgrade: bool = True):
     data = load_data()
     member_id = str(member.id)
 
-    if member_id not in data["riot_links"]:
+    if member_id not in data.get("riot_links", {}):
         return f"<@{member.id}> n'a pas lié son compte riot.", False
 
-    old_rank = data["riot_links"][member_id]["tft_rank"]
+    old_rank = data["riot_links"][member_id].get("tft_rank")
     puuid = data["riot_links"][member_id]["puuid"]
     cpid = data["riot_links"][member_id]["cpid"]
 
@@ -45,6 +88,9 @@ async def update_rank(interaction: discord.Interaction, member: discord.Member, 
         current_rank = await asyncio.to_thread(get_tft_rank, puuid, cpid)
     except RiotAPIError as e:
         return f"<@{member.id}> : erreur API Riot ({e})", False
+
+    if current_rank is None:
+        return f"<@{member.id}> : compte introuvable côté Riot, rôle inchangé.", False
 
     # Vérification du club WTB
     try:
@@ -66,48 +112,33 @@ async def update_rank(interaction: discord.Interaction, member: discord.Member, 
     except discord.HTTPException as e:
         return f"Erreur lors de l'ajout du rôle club : {e}", False
 
-    role_id = data.get(f"tft_rank_{current_rank}_role_id")
-    role = interaction.guild.get_role(role_id)
+    downgrade_ignored = (
+        not allow_downgrade
+        and old_rank
+        and rank_value(current_rank) < rank_value(old_rank)
+    )
+    target_rank = old_rank if downgrade_ignored else current_rank
 
-    if not allow_downgrade and rank_value(current_rank) < rank_value(old_rank):
-        old_role = interaction.guild.get_role(data.get(f"tft_rank_{old_rank}_role_id"))
-        if old_role and old_role not in member.roles:
-            try:
-                await member.add_roles(old_role)
-            except discord.Forbidden:
-                return "Le rôle est trop haut dans la hiérarchie.", False
-            except discord.HTTPException as e:
-                return f"Erreur lors de l'ajout du rôle : {e}", False
-        return f"<@{member.id}> : rang en baisse ignoré (conservé : {old_rank}).", False
+    # Recharge + sauvegarde sous verrou pour ne pas écraser les autres tâches
+    if target_rank != old_rank:
+        async with data_lock:
+            fresh = load_data()
+            if member_id in fresh.get("riot_links", {}):
+                fresh["riot_links"][member_id]["tft_rank"] = target_rank
+                save_data(fresh)
 
-    if current_rank != old_rank:
-        data["riot_links"][member_id]["tft_rank"] = current_rank
-        save_data(data)
+    try:
+        changed = await set_rank_role(interaction.guild, member, data, target_rank)
+    except discord.Forbidden:
+        return "Le rôle est trop haut dans la hiérarchie.", False
+    except discord.HTTPException as e:
+        return f"Erreur lors de la mise à jour du rôle : {e}", False
 
-        old_role = interaction.guild.get_role(data.get(f"tft_rank_{old_rank}_role_id"))
-        new_roles = [r for r in member.roles if r != old_role]
-        if role not in new_roles:
-            new_roles.append(role)
-
-        try:
-            await member.edit(roles=new_roles)
-        except discord.Forbidden:
-            return "Le rôle est trop haut dans la hiérarchie.", False
-        except discord.HTTPException as e:
-            return f"Erreur lors de la mise à jour du rôle : {e}", False
-
+    if downgrade_ignored:
+        return f"<@{member.id}> : rang en baisse ignoré (conservé : {old_rank}).", changed
+    if changed:
         return f"<@{member.id}> a eu son rôle mis a jour !", True
-    else:
-        if role not in member.roles:
-            try:
-                await member.add_roles(role)
-            except discord.Forbidden:
-                return "Le rôle est trop haut dans la hiérarchie.", False
-            except discord.HTTPException as e:
-                return f"Erreur lors de l'ajout du rôle : {e}", False
-            return f"<@{member.id}> a eu son rôle mis a jour !", True
-
-        return f"<@{member.id}> avait déjà le bon rôle.", False
+    return f"<@{member.id}> avait déjà le bon rôle.", False
 
 class UpdateRankView(discord.ui.View):
     def __init__(self):
@@ -145,6 +176,14 @@ def setup(bot):
     @bot.tree.command(name="update_rank_everyone", description="Met a jour le rank de tout le serveur")
     async def update_rank_everyone_command(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
+        if bulk_update_lock.locked():
+            await interaction.edit_original_response(
+                content="Une mise à jour des ranks est en cours, on attend qu'elle finisse..."
+            )
+        async with bulk_update_lock:
+            await _update_rank_everyone(interaction)
+
+    async def _update_rank_everyone(interaction: discord.Interaction):
 
         members = interaction.guild.members
         total = len(members)
@@ -193,6 +232,13 @@ def setup(bot):
 
     @tasks.loop(hours=1)
     async def auto_update_rank_everyone():
+        if bulk_update_lock.locked():
+            print("[auto_update_rank] : mise à jour déjà en cours, tour ignoré.", flush=True)
+            return
+        async with bulk_update_lock:
+            await _auto_update_rank_everyone()
+
+    async def _auto_update_rank_everyone():
         guild = bot.get_guild(int(os.getenv("GUILD_ID")))
         members = guild.members
         total = len(members)

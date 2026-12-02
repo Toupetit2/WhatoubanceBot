@@ -6,20 +6,29 @@ def in_wtb_club(riotID):
     url = "https://api-ggtech.leagueoflegends.com/api/v2/public/showcase/tft-clubs-fr/teamMembers?visible=true&perPage=-1&teamSlug=whatoubance"
 
     response = requests.get(url)
-    
-    if response.status_code == 200:
-        data = response.json()
-    else:
-        print("Error GGtech API: ", response.text, flush=True)
 
-    data = data["returnData"]["data"]
+    if response.status_code != 200:
+        print("Error GGtech API:", response.text, flush=True)
+        return False
+
+    data = response.json()["returnData"]["data"]
+
+    target = riotID.strip().casefold()
+
     for player in data:
-            if player.get("gameNicks"):
-                if riotID == player["gameNicks"][0]["nick"]:
-                    return True
-            
-    return False
+        display_name = player.get("displayName", "").strip().casefold()
 
+        if display_name == target:
+            return True
+
+        for account in player.get("gameNicks", []):
+            nick = account.get("nick", "").strip().casefold()
+
+            if nick == target:
+                return True
+
+    return False
 print(in_wtb_club("Toupetit2#WTB"))
+
 
 
